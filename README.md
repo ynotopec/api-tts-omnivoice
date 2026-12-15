@@ -19,29 +19,42 @@ and vLLM-Omni v0.19.0rc1. Native Linux and Docker use the same installer.
 
 ## Configuration
 
-Run from the repository root as the service user. For a fresh installation
-create the key outside the repository. Keep an existing key if still private.
+Use `VLLM_API_KEY` in a private `.env`. From the repository root, run
+the following as the service user to generate a random key on first setup.
+Existing files are preserved.
 
 ```bash
 umask 077
-mkdir -p "$HOME/.config/omnivoice"
-key="$HOME/.config/omnivoice/key"
-test -e "$key" || openssl rand -hex 32 > "$key"
-cp -n .env.example .env
-chmod 600 "$key" .env
-# Add this setting once, or edit the existing entry.
-printf '\nAPI_KEY_FILE=%s\n' "$key" >> .env
+if [[ ! -e .env ]]; then
+  key=$(openssl rand -hex 32) &&
+    { cat .env.example && printf '\nVLLM_API_KEY=%s\n' "$key"; } > .env
+  unset key
+fi
+chmod 600 .env
 ```
 
-Use a trusted, owner-only .env with simple unquoted KEY=value lines and
-absolute paths. Native scripts source it as Bash. Docker uses env-file syntax.
-Key precedence is API_KEY_FILE, VLLM_API_KEY, then legacy API_KEY.
-Use only the file setting with Docker to keep the value out of docker inspect.
+For an existing installation, edit the key in place. Legacy `API_KEY` is
+still accepted when `VLLM_API_KEY` is absent or empty. Use simple unquoted
+KEY=value lines and keep .env trusted. Native scripts source it as Bash.
+Docker uses env-file syntax and exposes inline keys through `docker inspect`.
+To avoid that, remove both inline keys and set only `API_KEY_FILE` to an
+absolute path to a private key file. The file takes precedence when set.
+
 The launcher exports VLLM_API_KEY to vLLM. Privileged users and processes
 with permission to inspect its environment can still see the key, including
 through `ps eww`. Use a dedicated account. Keep the listener on a trusted
 network behind TLS and restrict routes, request sizes and concurrency at the
 proxy. vLLM authentication does not cover every management endpoint.
+
+## GPU selection
+
+Leave `CUDA_VISIBLE_DEVICES` commented on a single GPU or when an orchestrator
+manages visibility. Remove any old `CUDA_VISIBLE_DEVICES=0` line to inherit
+the runtime setting. An explicit empty value hides all GPUs. OmniVoice uses
+logical device 0 within the visible set. For the second physical GPU on a
+native host, set `CUDA_VISIBLE_DEVICES=1` in .env. With Docker, instead run
+`DOCKER_GPUS=device=1 ./docker-run.sh` to expose just that GPU (default
+`--gpus all`). Leave CUDA_VISIBLE_DEVICES unset inside that container.
 
 ## Native Linux
 
@@ -94,16 +107,15 @@ at build time. Never put secrets in build arguments.
 
 ## OpenAI SDK
 
-Set API_KEY_FILE to the client-side key path and adjust the URL as needed.
+Export VLLM_API_KEY in the client environment and adjust the URL as needed.
 
 ```python
 import os
-from pathlib import Path
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8091/v1",
-    api_key=Path(os.environ["API_KEY_FILE"]).read_text().strip(),
+    api_key=os.environ["VLLM_API_KEY"],
 )
 with client.audio.speech.with_streaming_response.create(
     model="k2-fsa/OmniVoice", input="Bonjour.", voice="default", response_format="wav"
@@ -133,7 +145,9 @@ Use the host PID of the parent vLLM process. Run as the service user or root.
 ```bash
 watch -n 2 python3 resources.py 138680
 # In another terminal, with the key created above
-export API_KEY_FILE="$HOME/.config/omnivoice/key"
+set -a
+source ./.env
+set +a
 python3 benchmark.py --host 10.0.1.1 --port 8581 --runs 10 --output output.wav
 ```
 

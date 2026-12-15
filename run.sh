@@ -23,13 +23,12 @@ else
 fi
 unset API_KEY
 if [[ -z "$VLLM_API_KEY" || "$VLLM_API_KEY" == change-me ]]; then
-  echo "ERROR: configure a private API_KEY_FILE, VLLM_API_KEY or API_KEY" >&2
+  echo "ERROR: set VLLM_API_KEY in .env or configure API_KEY_FILE" >&2
   exit 1
 fi
 export VLLM_API_KEY
 export HF_HOME="${HF_HOME:-$APP_DIR/.cache/huggingface}"
 [[ "$HF_HOME" = /* ]] || HF_HOME="$APP_DIR/$HF_HOME"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export PYTHONUNBUFFERED=1
@@ -65,5 +64,5 @@ case "$TRUST_REMOTE_CODE" in
 esac
 
 echo "Starting $MODEL_ID at http://$HOST:$PORT/v1/audio/speech"
-echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES requested dtype=$DTYPE stage=${STAGE_CONFIGS_PATH:-auto}"
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-unset} requested dtype=$DTYPE stage=${STAGE_CONFIGS_PATH:-auto}"
 exec "$VENV_DIR/bin/vllm" "${ARGS[@]}"

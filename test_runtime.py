@@ -28,6 +28,7 @@ class RuntimeTests(unittest.TestCase):
         (self.root / "bin").mkdir()
         self.stub("vllm", """
 test "$VLLM_API_KEY" = test-secret && test -z "${API_KEY:-}" || exit 9
+echo "child-gpu=${CUDA_VISIBLE_DEVICES-unset}"
 printf '%s\\n' "$@"
 """)
         self.stub("docker", 'printf "%s\\n" "$@"')
@@ -66,6 +67,23 @@ printf '%s\\n' "$@"
         self.assertEqual(stage["engine_args"]["model_class_name"], "OmniVoicePipeline")
         for field in ("dtype", "trust_remote_code", "gpu_memory_utilization"):
             self.assertNotIn(field, stage["engine_args"])
+
+    def test_gpu_visibility(self):
+        config = (ROOT / ".env.example").read_text() + "\nVLLM_API_KEY=test-secret\n"
+        self.assertIn("child-gpu=unset\n", self.launch(config))
+        for value in ("", "2,3", "GPU-example"):
+            self.env["CUDA_VISIBLE_DEVICES"] = value
+            self.assertIn(f"child-gpu={value}\n", self.launch(config))
+        self.assertIn("child-gpu=1\n", self.launch(config + "CUDA_VISIBLE_DEVICES=1"))
+
+    def test_native_key_precedence(self):
+        self.launch("API_KEY=old-key\nVLLM_API_KEY=test-secret")
+
+    def test_docker_gpu_selection(self):
+        self.env["DOCKER_GPUS"] = "device=1"
+        out = self.launch("VLLM_API_KEY=test-secret", script="docker-run.sh")
+        self.assertIn("--gpus\ndevice=1\n", out)
+        self.assertIn("--env-file\n.env", out)
 
     def test_key_file(self):
         key = self.root / "key"

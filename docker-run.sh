@@ -22,7 +22,7 @@ if [[ -n "${API_KEY_FILE:-}" ]]; then
 fi
 
 docker build -t "$IMAGE" .
-exec docker run --rm --name "$NAME" --gpus all \
+exec docker run --rm --name "$NAME" --gpus "${DOCKER_GPUS:-all}" \
   --shm-size "${SHM_SIZE:-1g}" \
   -p "${bind_host:-${HOST:-127.0.0.1}}:${bind_port:-${PORT:-8091}}:8091" \
   --env-file .env "${args[@]}" \
