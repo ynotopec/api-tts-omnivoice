@@ -1,76 +1,69 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="$(basename "$APP_DIR")"
-
 if [[ -f "$APP_DIR/.env" ]]; then
   set -a
-  # shellcheck disable=SC1091
   source "$APP_DIR/.env"
   set +a
 fi
 
-HOST="${1:-${HOST:-0.0.0.0}}"
+HOST="${1:-${HOST:-127.0.0.1}}"
 PORT="${2:-${PORT:-8091}}"
-
-VENV_DIR="${VENV_DIR:-$HOME/venv/$APP_NAME}"
-
 MODEL_ID="${MODEL_ID:-k2-fsa/OmniVoice}"
-API_KEY="${API_KEY:-}"
+VENV_DIR="${VENV_DIR:-$HOME/venv/${APP_DIR##*/}}"
+DTYPE="${DTYPE:-float32}"
+TRUST_REMOTE_CODE="${TRUST_REMOTE_CODE:-0}"
 
-HF_HOME="${HF_HOME:-$APP_DIR/.cache/huggingface}"
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
-
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.50}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
-DTYPE="${DTYPE:-float16}"
-TRUST_REMOTE_CODE="${TRUST_REMOTE_CODE:-1}"
-
-export HF_HOME
-export CUDA_VISIBLE_DEVICES
+if [[ -n "${API_KEY_FILE:-}" ]]; then
+  VLLM_API_KEY="$(<"$API_KEY_FILE")"
+else
+  VLLM_API_KEY="${VLLM_API_KEY:-${API_KEY:-}}"
+fi
+unset API_KEY
+if [[ -z "$VLLM_API_KEY" || "$VLLM_API_KEY" == change-me ]]; then
+  echo "ERROR: configure a private API_KEY_FILE, VLLM_API_KEY or API_KEY" >&2
+  exit 1
+fi
+export VLLM_API_KEY
+export HF_HOME="${HF_HOME:-$APP_DIR/.cache/huggingface}"
+[[ "$HF_HOME" = /* ]] || HF_HOME="$APP_DIR/$HF_HOME"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export PYTHONUNBUFFERED=1
 
-if [[ ! -f "$VENV_DIR/bin/activate" ]]; then
-  echo "ERROR: Virtual environment not found at $VENV_DIR" >&2
-  echo "Run ./install.sh successfully first, or set VENV_DIR to the correct environment." >&2
+if [[ ! -x "$VENV_DIR/bin/vllm" ]]; then
+  echo "ERROR: missing $VENV_DIR/bin/vllm. Run ./install.sh or set VENV_DIR." >&2
   exit 1
 fi
+export VIRTUAL_ENV="$VENV_DIR"
+export PATH="$VENV_DIR/bin:$PATH"
 
-# shellcheck disable=SC1091
-source "$VENV_DIR/bin/activate"
-
-if ! command -v vllm >/dev/null 2>&1; then
-  echo "ERROR: vllm CLI not found in the activated virtual environment: $VENV_DIR" >&2
-  echo "The install likely did not complete. Run ./install.sh and check for errors before starting the API." >&2
-  exit 127
+ARGS=(serve "$MODEL_ID" --host "$HOST" --port "$PORT" --omni --dtype "$DTYPE")
+if [[ "$MODEL_ID" == k2-fsa/OmniVoice || -n "${STAGE_CONFIGS_PATH:-}" ]]; then
+  STAGE_CONFIGS_PATH="${STAGE_CONFIGS_PATH:-$APP_DIR/omnivoice.yaml}"
+  [[ -r "$STAGE_CONFIGS_PATH" ]] || { echo "Unreadable stage config" >&2; exit 1; }
+  ARGS+=(--stage-configs-path "$STAGE_CONFIGS_PATH")
 fi
-
-ARGS=(
-  serve "$MODEL_ID"
-  --host "$HOST"
-  --port "$PORT"
-  --omni
-  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
-  --max-model-len "$MAX_MODEL_LEN"
-  --dtype "$DTYPE"
-)
-
-if [[ "$TRUST_REMOTE_CODE" == "1" || "$TRUST_REMOTE_CODE" == "true" ]]; then
-  ARGS+=(--trust-remote-code)
+if [[ "$MODEL_ID" == k2-fsa/OmniVoice ]]; then
+  case "$DTYPE" in
+    float32|float16|bfloat16) ;;
+    *) echo "Use float32, float16 or bfloat16 for OmniVoice" >&2; exit 1 ;;
+  esac
+  if [[ -n "${GPU_MEMORY_UTILIZATION:-}${MAX_MODEL_LEN:-}" ]]; then
+    echo "WARNING: OmniVoice diffusion ignores GPU_MEMORY_UTILIZATION and MAX_MODEL_LEN" >&2
+  fi
+else
+  ARGS+=(--gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.50}" --max-model-len "${MAX_MODEL_LEN:-4096}")
 fi
+case "$TRUST_REMOTE_CODE" in
+  1|true) ARGS+=(--trust-remote-code) ;;
+  0|false) ;;
+  *) echo "Invalid TRUST_REMOTE_CODE" >&2; exit 1 ;;
+esac
 
-if [[ -n "$API_KEY" ]]; then
-  ARGS+=(--api-key "$API_KEY")
-fi
-
-echo "==> Starting OmniVoice OpenAI-compatible API"
-echo "    URL:   http://${HOST}:${PORT}/v1/audio/speech"
-echo "    Model: $MODEL_ID"
-echo "    Venv:  $VENV_DIR"
-echo "    GPU:   CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
-echo
-
-exec vllm "${ARGS[@]}"
+echo "Starting $MODEL_ID at http://$HOST:$PORT/v1/audio/speech"
+echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES requested dtype=$DTYPE stage=${STAGE_CONFIGS_PATH:-auto}"
+exec "$VENV_DIR/bin/vllm" "${ARGS[@]}"
