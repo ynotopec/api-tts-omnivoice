@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-set +x
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="$(basename "$APP_DIR")"
 
 if [[ -f "$APP_DIR/.env" ]]; then
+  set -a
   # shellcheck disable=SC1091
   source "$APP_DIR/.env"
+  set +a
 fi
 
-unset API_KEY VLLM_API_KEY
 VENV_DIR="${VENV_DIR:-$HOME/venv/$APP_NAME}"
 
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
@@ -37,12 +37,21 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "$VENV_DIR")"
-if [[ ! -f "$VENV_DIR/pyvenv.cfg" ]]; then
-  uv venv --python "$PYTHON_VERSION" "$VENV_DIR"
-fi
+
+echo "==> Installing Python $PYTHON_VERSION if needed..."
+uv python install "$PYTHON_VERSION"
+
+echo "==> Creating/upgrading venv..."
+uv venv --clear --python "$PYTHON_VERSION" "$VENV_DIR"
+
+# shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
-export UV_PYTHON="$VENV_DIR/bin/python"
-unset UV_SYSTEM_PYTHON
+
+echo "==> Upgrading packaging tools..."
+uv pip install -U pip setuptools wheel packaging ninja
+
+echo "==> Removing possibly incompatible versions..."
+uv pip uninstall vllm vllm-omni || true
 
 detect_vllm_cuda_tag() {
   if ldconfig -p 2>/dev/null | awk '/libcudart[.]so[.]13/ {found=1} END {exit !found}'; then
@@ -53,7 +62,7 @@ detect_vllm_cuda_tag() {
   local cuda_dir
   for cuda_dir in /usr/local/cuda /usr/local/cuda-*; do
     [[ -e "$cuda_dir" ]] || continue
-    if [[ -f "$cuda_dir/lib64/libcudart.so.13" || -f "$cuda_dir/targets/$(uname -m)-linux/lib/libcudart.so.13" ]]; then
+    if [[ -f "$cuda_dir/lib64/libcudart.so.13" || -f "$cuda_dir/targets/x86_64-linux/lib/libcudart.so.13" ]]; then
       echo "cu130"
       return
     fi
@@ -89,16 +98,35 @@ case "$VLLM_CUDA_TAG" in
     ;;
 esac
 
-uv pip install pip setuptools wheel packaging ninja
-backend=auto
-vllm_spec="vllm==${VLLM_VERSION}"
-if [[ "$CUDA_TAG" == cu130 ]]; then
-  backend=cu130
-  vllm_spec="https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+cu130-cp38-abi3-manylinux_2_35_$(uname -m).whl"
+if [ "$CUDA_TAG" = "cu130" ]; then
+  echo "==> Using vLLM +cu130 wheel for CUDA 13.x"
+else
+  echo "==> Using default vLLM backend selection"
 fi
 
-# Resolve the wheel and runtime dependencies together so the torch pins hold.
-uv pip install --torch-backend="$backend" "$vllm_spec" \
+echo "==> Installing vLLM pinned version..."
+if [ "$CUDA_TAG" = "default" ]; then
+  uv pip install --reinstall "vllm==${VLLM_VERSION}" --torch-backend=auto
+else
+  CPU_ARCH="$(uname -m)"
+  VLLM_WHEEL_URL="https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+${CUDA_TAG}-cp38-abi3-manylinux_2_35_${CPU_ARCH}.whl"
+  echo "==> Downloading vLLM wheel: ${VLLM_WHEEL_URL}"
+  uv pip install --reinstall "${VLLM_WHEEL_URL}"
+fi
+
+# Ensure PyTorch matches the CUDA version for vLLM cu130 wheels
+if [ "$CUDA_TAG" = "cu130" ]; then
+  echo "==> Installing PyTorch with CUDA 13..."
+  uv pip install "torch==2.10.0+cu130" "torchvision" "torchaudio" \
+    --index-url https://download.pytorch.org/whl/cu130
+fi
+
+echo "==> Installing vLLM-Omni from matching GitHub tag..."
+uv pip install --reinstall --no-deps \
+  "git+https://github.com/vllm-project/vllm-omni.git@${VLLM_OMNI_GIT_REF}"
+
+echo "==> Installing useful/runtime clients..."
+uv pip install -U \
   openai \
   httpx \
   soundfile \
@@ -112,7 +140,7 @@ uv pip install --torch-backend="$backend" "$vllm_spec" \
   "cache-dit" \
   diffusers \
   "fa3-fwd==0.0.2" \
-  "imageio[ffmpeg]" \
+  imageio[ffmpeg] \
   janus \
   omegaconf \
   onnxruntime \
@@ -124,8 +152,12 @@ uv pip install --torch-backend="$backend" "$vllm_spec" \
   torchsde \
   "x-transformers>=2.12.2"
 
-uv pip install --no-deps \
-  "git+https://github.com/vllm-project/vllm-omni.git@${VLLM_OMNI_GIT_REF}"
+# Pin torch to 2.10.0 to avoid version conflicts with vLLM
+if [ "$CUDA_TAG" = "cu130" ]; then
+  echo "==> Pinning PyTorch to 2.10.0..."
+  uv pip install "torch==2.10.0" "torchvision" "torchaudio" \
+    --index-url https://download.pytorch.org/whl/cu130 --upgrade
+fi
 
 echo "==> Verifying imports..."
 python - <<'PY'
@@ -159,7 +191,7 @@ except Exception as e:
 print("OK: install verification complete")
 PY
 
-if [[ ! -x "$VENV_DIR/bin/vllm" ]]; then
+if ! command -v vllm >/dev/null 2>&1; then
   echo "ERROR: vLLM import succeeded, but the vllm CLI was not found in $VENV_DIR/bin" >&2
   exit 1
 fi
@@ -169,4 +201,4 @@ echo
 echo "✅ Install OK"
 echo
 echo "Run:"
-echo "  ./run.sh"
+echo "  source ./run.sh 0.0.0.0 8091"
