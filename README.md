@@ -7,10 +7,9 @@ and vLLM-Omni v0.19.0rc1. Native Linux and Docker use the same installer.
 
 * Rotate any key previously passed on the command line. A private key is
   required, including on loopback. Missing keys and `change-me` stop startup.
-* **Check your existing .env before restarting.** The old example set
-  `DTYPE=float16` while the bundled upstream stage overrode it with float32.
-  Set `DTYPE=float32` to keep that baseline. Reduced precision now reaches
-  the stage configuration and requires an audio check.
+* Remove DTYPE from existing OmniVoice configurations. The bundled stage
+  uses FP32. Old float16 and bfloat16 settings trigger a warning and revert
+  to float32. Custom stage files retain their own precision policy.
 * Remove `GPU_MEMORY_UTILIZATION` and `MAX_MODEL_LEN` for OmniVoice.
   They still pass through for other model IDs. The new defaults bind to
   loopback and disable remote model code. Check any existing HOST setting.
@@ -25,11 +24,17 @@ Existing files are preserved.
 
 ```bash
 umask 077
-if [[ ! -e .env ]]; then
-  key=$(openssl rand -hex 32) &&
-    { cat .env.example && printf '\nVLLM_API_KEY=%s\n' "$key"; } > .env
-  unset key
-fi
+python3 - <<'PYKEY'
+from pathlib import Path
+import secrets
+
+template = Path(".env.example").read_text()
+try:
+    with open(".env", "x") as out:
+        out.write(template.replace("VLLM_API_KEY=", "VLLM_API_KEY=" + secrets.token_hex(32)))
+except FileExistsError:
+    print("Existing .env preserved. Edit it to rotate credentials.")
+PYKEY
 chmod 600 .env
 ```
 
@@ -128,7 +133,10 @@ with client.audio.speech.with_streaming_response.create(
 The [upstream stage](https://github.com/vllm-project/vllm-omni/blob/v0.19.0rc1/vllm_omni/model_executor/stage_configs/omnivoice.yaml)
 uses one diffusion pipeline. Its explicit values win during the
 [configuration merge](https://github.com/vllm-project/vllm-omni/blob/v0.19.0rc1/vllm_omni/entrypoints/utils.py).
-The local omnivoice.yaml inherits dtype and remote-code policy from the CLI.
+The local omnivoice.yaml keeps upstream FP32 and inherits the remote-code
+policy from the CLI. The [decoder](https://github.com/vllm-project/vllm-omni/blob/v0.19.0rc1/vllm_omni/model_executor/models/omnivoice/omnivoice_decoder.py)
+accumulates RVQ outputs in float32 before a linear layer. Loading the entire
+pipeline in FP16 or BF16 can leave incompatible input and weight types.
 For a local model copy set STAGE_CONFIGS_PATH to the absolute path of this
 YAML. Check any custom stage for overrides.
 
@@ -157,14 +165,42 @@ matching GPU processes. Sampling can miss peaks. On unified memory systems
 avoid adding GPU usage to PSS. Check active paging with `vmstat 1` (si/so
 after the first row). Host swap occupancy alone cannot identify the service.
 
-Record idle, under-load and post-load samples for float32, bfloat16 and
-float16 with identical text, background load and hardware. Restart between
-runs. The benchmark requires HTTP 401 without a key, validates authenticated
+Record idle, under-load and post-load samples with identical text,
+background load and hardware. Compare short and long requests separately. The benchmark requires HTTP 401 without a key, validates authenticated
 WAV framing, excludes one warm-up and prints median end-to-end latency and
 real-time factor (elapsed seconds / audio seconds). RTF below 1 means faster
 than playback. Listen to the samples for clipping, silence and pronunciation
-changes. A valid WAV alone cannot establish quality. Keep float32 if a
-reduced-precision run fails. No hardware savings are assumed.
+changes. A valid WAV alone cannot establish quality. No hardware savings
+are assumed.
+
+## Startup diagnostics
+
+If StageDiffusionProc exits during handshake, find the earliest child
+exception. The engine runs a warm-up before announcing readiness. Check the
+first error before changing dependencies. Keep logs private.
+
+```bash
+umask 077
+log=$(mktemp)
+bash ./run.sh 2>&1 | tee "$log"
+grep -nE 'Dummy run failed|fatal error|Error:|Traceback' "$log" | head -25
+```
+
+On GB10, a PyTorch architecture warning alone does not establish a CUDA
+failure. Test CUDA and PyTorch SDPA in the same venv with the same device
+visibility. This checks basic kernels only.
+
+```bash
+~/venv/api-tts-omnivoice/bin/python - <<'PYCUDA'
+import torch
+print(torch.__version__, torch.version.cuda, torch.cuda.get_device_capability())
+print(torch.cuda.get_arch_list())
+q = torch.ones((1, 2, 64, 64), device="cuda", dtype=torch.float32)
+y = torch.nn.functional.scaled_dot_product_attention(q, q, q)
+torch.testing.assert_close(y, q)
+print("CUDA FP32 SDPA OK")
+PYCUDA
+```
 
 ## Offline tests
 

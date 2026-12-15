@@ -52,7 +52,8 @@ printf '%s\\n' "$@"
         out = self.launch("API_KEY=test-secret\nDTYPE=float16\nGPU_MEMORY_UTILIZATION=0.01\nMAX_MODEL_LEN=4096",
                           "10.0.1.1", "8581")
         self.assertIn("--host\n10.0.1.1\n--port\n8581", out)
-        self.assertIn("--dtype\nfloat16", out)
+        self.assertIn("--dtype\nfloat32", out)
+        self.assertIn("using float32 instead of float16", out)
         self.assertIn("--stage-configs-path\n" + str(self.root / "omnivoice.yaml"), out)
         self.assertIn("WARNING", out)
         self.assertNotIn("--gpu-memory-utilization", out)
@@ -65,16 +66,27 @@ printf '%s\\n' "$@"
         stage, = yaml.safe_load((ROOT / "omnivoice.yaml").read_text())["stage_args"]
         self.assertEqual(stage["stage_type"], "diffusion")
         self.assertEqual(stage["engine_args"]["model_class_name"], "OmniVoicePipeline")
-        for field in ("dtype", "trust_remote_code", "gpu_memory_utilization"):
+        self.assertEqual(stage["engine_args"]["dtype"], "float32")
+        for field in ("trust_remote_code", "gpu_memory_utilization"):
             self.assertNotIn(field, stage["engine_args"])
 
     def test_gpu_visibility(self):
-        config = (ROOT / ".env.example").read_text() + "\nVLLM_API_KEY=test-secret\n"
+        config = (ROOT / ".env.example").read_text().replace("VLLM_API_KEY=", "VLLM_API_KEY=test-secret")
         self.assertIn("child-gpu=unset\n", self.launch(config))
         for value in ("", "2,3", "GPU-example"):
             self.env["CUDA_VISIBLE_DEVICES"] = value
             self.assertIn(f"child-gpu={value}\n", self.launch(config))
         self.assertIn("child-gpu=1\n", self.launch(config + "CUDA_VISIBLE_DEVICES=1"))
+
+    def test_injected_key_with_blank_template(self):
+        self.env["VLLM_API_KEY"] = "test-secret"
+        self.launch((ROOT / ".env.example").read_text())
+
+    def test_custom_stage_precision(self):
+        stage = self.root / "custom.yaml"
+        stage.write_text("stage_args: []")
+        out = self.launch(f"API_KEY=test-secret\nSTAGE_CONFIGS_PATH={stage}\nDTYPE=bfloat16")
+        self.assertIn("--dtype\nbfloat16", out)
 
     def test_native_key_precedence(self):
         self.launch("API_KEY=old-key\nVLLM_API_KEY=test-secret")
@@ -89,7 +101,7 @@ printf '%s\\n' "$@"
         key = self.root / "key"
         key.write_text("test-secret\n")
         config = f"API_KEY_FILE={key}\nHOST=10.0.1.1\nPORT=8581\nDTYPE=bfloat16"
-        self.assertIn("--dtype\nbfloat16", self.launch(config))
+        self.assertIn("--dtype\nfloat32", self.launch(config))
         out = self.launch(config, script="docker-run.sh")
         self.assertIn("10.0.1.1:8581:8091", out)
         self.assertIn("dst=/run/secrets/omnivoice,readonly", out)
